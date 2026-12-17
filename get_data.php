@@ -1,17 +1,11 @@
 <?php
 
-/* require_once($_SERVER["DOCUMENT_ROOT"] . "/bitrix/modules/main/include/prolog_before.php"); */
 error_reporting(1);
 ini_set('display_errors', 1);
 ini_set('max_execution_time', 3600);
 ini_set('memory_limit', '2048M');
 
-
-
-
 require_once __DIR__ . '/utils.php';
-
-
 
 setEnvData();
 define('DB_SERVER', $_ENV['DB_SERVER']);
@@ -19,14 +13,10 @@ define('DB_NAME', $_ENV['DB_NAME']);
 define('DB_USER', $_ENV['DB_USER']);
 define('DB_PASSWORD', $_ENV['DB_PASSWORD']);
 
-
 $connection = mysqli_connect(DB_SERVER, DB_USER, DB_PASSWORD, DB_NAME);
-
-
 if (!$connection) {
     die("Ошибка подключения: " . mysqli_connect_error());
 }
-
 mysqli_set_charset($connection, "utf8mb4");
 
 mysqli_query($connection, "CREATE TABLE IF NOT EXISTS quality_leads_snapshot_dev (
@@ -41,7 +31,6 @@ mysqli_query($connection, "CREATE TABLE IF NOT EXISTS quality_leads_snapshot_dev
     UNIQUE KEY unique_period (period_start, period_end)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
-
 mysqli_query($connection, "CREATE TABLE IF NOT EXISTS summary_report_dev (
     id INT AUTO_INCREMENT PRIMARY KEY,
     date_start DATETIME NOT NULL,
@@ -54,15 +43,8 @@ mysqli_query($connection, "CREATE TABLE IF NOT EXISTS summary_report_dev (
     UNIQUE KEY unique_period (date_start, date_end)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
-
-
-
-
-
-
-
 /* ============================================================
- * Функции снапшота (без изменений)
+ * Функции снапшота
  * ============================================================ */
 
 function snapshot_getQualityLeads($startStr, $endStr)
@@ -192,7 +174,6 @@ function snapshot_getLeadStatusMap()
 
 function saveQualityLeadsSnapshot($connection, $startStr, $endStr, $isCurrent = false)
 {
-    // 1. Проверяем наличие снапшота
     $checkSql = "SELECT id, is_final FROM quality_leads_snapshot_dev 
                  WHERE period_start = '" . mysqli_real_escape_string($connection, $startStr) . "'
                    AND period_end   = '" . mysqli_real_escape_string($connection, $endStr) . "'
@@ -204,23 +185,17 @@ function saveQualityLeadsSnapshot($connection, $startStr, $endStr, $isCurrent = 
     }
     if ($checkRes) mysqli_free_result($checkRes);
 
-    // 2. Определяем действие
     $action = 'insert';
     if ($existingRow !== null) {
         if ((int)$existingRow['is_final'] === 1) {
             logMessage("⏭️ Снапшот quality за {$startStr} - {$endStr} уже зафиксирован. Пропускаем.");
             return;
         }
-        if ($isCurrent) {
-            $action = 'update';       // текущая неделя — перезаписываем
-        } else {
-            $action = 'finalize';     // была текущей на прошлом прогоне — фиксируем
-        }
+        $action = $isCurrent ? 'update' : 'finalize';
     }
 
     logMessage("📸 Собираем снапшот quality за {$startStr} - {$endStr} [{$action}]");
 
-    // 3. Сбор данных (без изменений)
     $leads       = snapshot_getQualityLeads($startStr, $endStr);
     $leadIds     = array_column($leads, 'ID');
     $dealsByLead = snapshot_getDealsByLeadIds($leadIds);
@@ -263,7 +238,6 @@ function saveQualityLeadsSnapshot($connection, $startStr, $endStr, $isCurrent = 
         return;
     }
 
-    // 4. Запись в БД
     $finalFlag = $isCurrent ? 0 : 1;
     $jsonEsc   = mysqli_real_escape_string($connection, $json);
     $leadsCnt  = (int)count($leads);
@@ -297,25 +271,39 @@ function saveQualityLeadsSnapshot($connection, $startStr, $endStr, $isCurrent = 
     }
 }
 
+$cliMode  = 'week';
+$cliStart = null;
+$cliEnd   = null;
 
+if (PHP_SAPI === 'cli' && !empty($argv)) {
+    foreach ($argv as $arg) {
+        if (strpos($arg, 'mode=') === 0) {
+            $cliMode = substr($arg, 5);
+        } elseif (strpos($arg, 'date_start=') === 0) {
+            $cliStart = substr($arg, 11);
+        } elseif (strpos($arg, 'date_end=') === 0) {
+            $cliEnd = substr($arg, 9);
+        }
+    }
+}
+if (!in_array($cliMode, ['week', 'month', 'quarter', 'year'], true)) {
+    $cliMode = 'week';
+}
 
+logMessage("Запуск обработки сводного отчета [mode={$cliMode}]");
 
-logMessage("Запуск cron-обработки сводного отчета");
-
-$lockFile = __DIR__ . '/summary_report.lock';
+$lockFile = __DIR__ . "/summary_report_{$cliMode}.lock";
 if (file_exists($lockFile)) {
     $lockTime = filemtime($lockFile);
     if (time() - $lockTime < 3600) {
-        logMessage("Процесс уже запущен. Пропускаем.");
+        logMessage("Процесс [{$cliMode}] уже запущен. Пропускаем.");
         mysqli_close($connection);
         exit;
     }
 }
 file_put_contents($lockFile, time());
 
-
 try {
-
     $baseStart = isset($_GET['date_start'])
         ? DateTime::createFromFormat('Y-m-d H:i:s', $_GET['date_start'])
         : new DateTime();
@@ -328,77 +316,111 @@ try {
     $errorCount = 0;
     $skippedCount = 0;
 
-    // 3 предыдущие недели (Sat..Fri), от свежей к старой
-    $weeks = [];
-    for ($i = 0; $i < 3; $i++) {
-        $weekBaseStart = clone $baseStart;
-        $weekBaseEnd   = clone $baseEnd;
+    // 1. НЕДЕЛИ: 3 предыдущие + текущая
+    $today = new DateTime();
+    $periodsToProcess = [];
 
-        if ($i > 0) {
-            $weekBaseStart->modify("-{$i} weeks");
-            $weekBaseEnd->modify("-{$i} weeks");
+    if ($cliMode === 'week') {
+        $weeks = [];
+        for ($i = 0; $i < 3; $i++) {
+            $weekBaseStart = clone $baseStart;
+            $weekBaseEnd   = clone $baseEnd;
+
+            if ($i > 0) {
+                $weekBaseStart->modify("-{$i} weeks");
+                $weekBaseEnd->modify("-{$i} weeks");
+            }
+
+            $start = clone $weekBaseStart;
+            $start->modify("-1 weeks");
+            $start->modify('previous saturday');
+            $startStr = $start->format('Y-m-d 00:00:00');
+
+            $end = clone $weekBaseEnd;
+            $end->modify('previous friday');
+            $endStr = $end->format('Y-m-d 23:59:59');
+
+            $weeks[] = ['start' => $startStr, 'end' => $endStr, 'is_current' => false, 'need_snapshot' => ($i === 0)];
+        }
+        $weeks = array_reverse($weeks);
+
+        $dow = (int)$today->format('N');
+        $daysSinceSaturday = ($dow + 1) % 7;
+
+        $currentStart = clone $today;
+        if ($daysSinceSaturday > 0) {
+            $currentStart->modify("-{$daysSinceSaturday} days");
+        }
+        $currentStart->setTime(0, 0, 0);
+
+        $currentEnd = clone $currentStart;
+        $currentEnd->modify("+6 days");
+        $currentEnd->setTime(23, 59, 59);
+
+        $weeks[] = [
+            'start'         => $currentStart->format('Y-m-d H:i:s'),
+            'end'           => $currentEnd->format('Y-m-d H:i:s'),
+            'is_current'    => true,
+            'need_snapshot' => true,
+        ];
+
+        $periodsToProcess = $weeks;
+
+    } elseif ($cliMode === 'month' && $cliStart && $cliEnd) {
+        $curMonthStart = $today->format('Y-m-01 00:00:00');
+        $periodsToProcess[] = [
+            'start'         => $cliStart,
+            'end'           => $cliEnd,
+            'is_current'    => ($cliStart === $curMonthStart),
+            'need_snapshot' => true,
+        ];
+    } elseif ($cliMode === 'quarter' && $cliStart && $cliEnd) {
+        // Определяем начало текущего квартала
+        $curQ = (int)ceil((int)$today->format('n') / 3);
+        $curQStartMonth = str_pad((string)(($curQ - 1) * 3 + 1), 2, '0', STR_PAD_LEFT);
+        $curQuarterStart = $today->format("Y-{$curQStartMonth}-01 00:00:00");
+
+        $periodsToProcess[] = [
+            'start'         => $cliStart,
+            'end'           => $cliEnd,
+            'is_current'    => ($cliStart === $curQuarterStart),
+            'need_snapshot' => true,
+        ];
+
+    } elseif ($cliMode === 'year' && $cliStart && $cliEnd) {
+        $curYearStart = $today->format('Y-01-01 00:00:00');
+        $periodsToProcess[] = [
+            'start'         => $cliStart,
+            'end'           => $cliEnd,
+            'is_current'    => ($cliStart === $curYearStart),
+            'need_snapshot' => true,
+        ];
+    }
+    
+
+    foreach ($periodsToProcess as $week) {
+        $startStr     = $week['start'];
+        $endStr       = $week['end'];
+        $isCurrent    = !empty($week['is_current']);
+        $needSnapshot = !empty($week['need_snapshot']);
+
+        if ($needSnapshot) {
+            try {
+                saveQualityLeadsSnapshot($connection, $startStr, $endStr, $isCurrent);
+            } catch (Exception $e) {
+                logMessage("❌ Ошибка снапшота за {$startStr} - {$endStr}: " . $e->getMessage());
+            }
+        }
+        if ($needSnapshot) {
+            try {
+                saveQualityLeadsSnapshot($connection, $startStr, $endStr, $isCurrent);
+            } catch (Exception $e) {
+                logMessage("❌ Ошибка снапшота за {$startStr} - {$endStr}: " . $e->getMessage());
+            }
         }
 
-        $start = clone $weekBaseStart;
-        $start->modify("-1 weeks");
-        $start->modify('previous saturday');
-        $startStr = $start->format('Y-m-d 00:00:00');
+        logMessage("Проверка периода ({$startStr} - {$endStr})" . ($isCurrent ? " [ТЕКУЩИЙ]" : ""));
 
-        $end = clone $weekBaseEnd;
-        $end->modify('previous friday');
-        $endStr = $end->format('Y-m-d 23:59:59');
-
-        $weeks[] = ['start' => $startStr, 'end' => $endStr];
-    }
-
-    $weeks = array_reverse($weeks); // $weeks[2] = самая свежая предыдущая
-
-    // ----- Определяем ТЕКУЩУЮ неделю (Sat..upcoming Friday) -----
-    $today = clone $baseStart;
-    $dow   = (int)$today->format('N'); // 1=Mon..7=Sun
-    $daysSinceSaturday = ($dow + 1) % 7; // 0=Sat, 1=Sun, ..., 6=Fri
-
-    $currentStart = clone $today;
-    if ($daysSinceSaturday > 0) {
-        $currentStart->modify("-{$daysSinceSaturday} days");
-    }
-    $currentStart->setTime(0, 0, 0);
-
-    $currentEnd = clone $currentStart;
-    $currentEnd->modify("+6 days");
-    $currentEnd->setTime(23, 59, 59);
-
-    $currentStartStr = $currentStart->format('Y-m-d H:i:s');
-    $currentEndStr   = $currentEnd->format('Y-m-d H:i:s');
-
-    // ----- Снапшот самой свежей ПРЕДЫДУЩЕЙ недели (фиксируется) -----
-    try {
-        saveQualityLeadsSnapshot($connection, $weeks[2]['start'], $weeks[2]['end']);
-    } catch (Exception $e) {
-        logMessage("❌ Ошибка снапшота за {$weeks[2]['start']} - {$weeks[2]['end']}: " . $e->getMessage());
-    }
-
- // ----- Снапшот ТЕКУЩЕЙ недели (живой, is_final = 0) -----
-    try {
-        saveQualityLeadsSnapshot($connection, $currentStartStr, $currentEndStr, true);
-    } catch (Exception $e) {
-        logMessage("❌ Ошибка снапшота текущей недели {$currentStartStr} - {$currentEndStr}: " . $e->getMessage());
-    }
-    // ----- Текущая неделя добавляется в конец (после $weeks[2]) -----
-    $weeks[] = [
-        'start'      => $currentStartStr,
-        'end'        => $currentEndStr,
-        'is_current' => true,
-    ];
-
-    foreach ($weeks as $week) {
-        $startStr  = $week['start'];
-        $endStr    = $week['end'];
-        $isCurrent = !empty($week['is_current']);
-
-        logMessage("Проверка недели ({$startStr} - {$endStr})" . ($isCurrent ? " [ТЕКУЩАЯ]" : ""));
-
-        // Ищем существующую строку
         $checkSql = "SELECT id, is_completed FROM summary_report_dev 
                      WHERE date_start = '" . mysqli_real_escape_string($connection, $startStr) . "' 
                        AND date_end   = '" . mysqli_real_escape_string($connection, $endStr) . "' 
@@ -407,7 +429,7 @@ try {
 
         if ($checkResult === false) {
             $errorCount++;
-            logMessage("❌ Ошибка проверки недели {$startStr} - {$endStr}: " . mysqli_error($connection));
+            logMessage("❌ Ошибка проверки периода {$startStr} - {$endStr}: " . mysqli_error($connection));
             continue;
         }
 
@@ -417,7 +439,6 @@ try {
         }
         mysqli_free_result($checkResult);
 
-        // Решаем, что делать
         $action = 'insert';
         if ($existingRow !== null) {
             if ($isCurrent) {
@@ -425,7 +446,7 @@ try {
             } else {
                 if ((int)$existingRow['is_completed'] === 1) {
                     $skippedCount++;
-                    logMessage("⏭️ Неделя {$startStr} - {$endStr} уже зафиксирована. Пропускаем.");
+                    logMessage("⏭️ Период {$startStr} - {$endStr} уже зафиксирован. Пропускаем.");
                     continue;
                 } else {
                     $action = 'finalize';
@@ -434,15 +455,9 @@ try {
         }
 
         try {
-            logMessage("Обработка недели ({$startStr} - {$endStr}) [{$action}]");
+            logMessage("Обработка периода ({$startStr} - {$endStr}) [{$action}]");
 
             $leadsByManagersArr = getLeadsAndDealsByManagers($startStr, $endStr);
-
-            if (empty($leadsByManagersArr)) {
-                logMessage("Нет данных для недели {$startStr} - {$endStr}");
-            }
-
-            // Передаём диапазон явно, чтобы источники считались именно за эту неделю
             $sourcesJSON = mysqli_real_escape_string($connection, getSources($startStr, $endStr));
             $jsonData    = mysqli_real_escape_string(
                 $connection,
@@ -458,9 +473,9 @@ try {
             } else {
                 $rowId = (int)$existingRow['id'];
                 $sql = "UPDATE summary_report_dev SET 
-                            by_managers  = '{$jsonData}', 
-                            is_completed = {$completedFlag}, 
-                            updated_at   = NOW(), 
+                            by_managers   = '{$jsonData}', 
+                            is_completed  = {$completedFlag}, 
+                            updated_at    = NOW(), 
                             leads_sources = '{$sourcesJSON}' 
                         WHERE id = {$rowId}";
             }
@@ -469,10 +484,10 @@ try {
                 throw new Exception("Ошибка запроса: " . mysqli_error($connection));
             }
             $processedCount++;
-            logMessage("✅ Неделя {$startStr} - {$endStr} обработана [{$action}]");
+            logMessage("✅ Период {$startStr} - {$endStr} обработан [{$action}]");
         } catch (Exception $e) {
             $errorCount++;
-            logMessage("❌ Ошибка обработки недели {$startStr} - {$endStr}: " . $e->getMessage());
+            logMessage("❌ Ошибка обработки периода {$startStr} - {$endStr}: " . $e->getMessage());
         }
     }
 

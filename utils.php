@@ -163,16 +163,59 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
     // $_GET['script'] доступен и при запуске из консоли.
     $isScript = isset($_GET['script']) && (int)$_GET['script'] === 1;
 
+    $mode = $_GET['mode'] ?? 'week';
+    if (!in_array($mode, ['week', 'month', 'quarter', 'year'], true)) {
+        $mode = 'week';
+    }
+
     $isCompleted = isset($selectedDate['is_completed']) ? (int)$selectedDate['is_completed'] : 1;
 
     if ($isCompleted) {
-        $quoteText = '* Количество лидов, отражённое в колонках статусов, приведено по состоянию на утро понедельника текущей недели';
+        if ($mode === 'month') {
+            $quoteText = '* Количество лидов, отражённое в колонках статусов, приведено по состоянию на 1-е число следующего месяца';
+        } elseif ($mode === 'quarter') {
+            $quoteText = '* Количество лидов, отражённое в колонках статусов, приведено по состоянию на 1-е число следующего квартала';
+        } elseif ($mode === 'year') {
+            $quoteText = '* Количество лидов, отражённое в колонках статусов, приведено по состоянию на 1 января следующего года';
+        } else {
+            $quoteText = '* Количество лидов, отражённое в колонках статусов, приведено по состоянию на утро понедельника текущей недели';
+        }
     } else {
-        $quoteText = '* Данные текущей недели ещё не зафиксированы и отражены по состоянию на '
+        $periodLabel = match ($mode) {
+            'month'   => 'текущего месяца',
+            'quarter' => 'текущего квартала',
+            'year'    => 'текущего года',
+            default   => 'текущей недели',
+        };
+        $fixLabel = match ($mode) {
+            'month'   => '1-го числа следующего месяца',
+            'quarter' => '1-го числа следующего квартала',
+            'year'    => '1 января следующего года',
+            default   => 'в ближайший понедельник',
+        };
+        $quoteText = "* Данные {$periodLabel} ещё не зафиксированы и отражены по состоянию на "
             . date('d.m.Y H:i')
-            . '. Итоговые значения будут зафиксированы в ближайший понедельник.';
+            . ". Итоговые значения будут зафиксированы {$fixLabel}.";
     }
 
+    $totalRowTitle = match ($mode) {
+        'month'   => 'Всего за месяц',
+        'quarter' => 'Всего за квартал',
+        'year'    => 'Всего за год',
+        default   => 'Всего за неделю',
+    };
+    $periodGenitive = match ($mode) {
+        'month'   => 'отчетный месяц',
+        'quarter' => 'отчетный квартал',
+        'year'    => 'отчетный год',
+        default   => 'отчетную неделю',
+    };
+    $last4Label = match ($mode) {
+        'month'   => 'за&nbsp;последние&nbsp;4&nbsp;отчетных&nbsp;месяца',
+        'quarter' => 'за&nbsp;последние&nbsp;4&nbsp;квартала',
+        'year'    => 'за&nbsp;последние&nbsp;4&nbsp;года',
+        default   => 'за&nbsp;последние&nbsp;4&nbsp;отчетные&nbsp;недели',
+    };
     $fontsize = $pdf ? 'font-size:12pt;' : '';
 
     // Переиспользуем соединение, если передано снаружи
@@ -184,7 +227,6 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
 
     $stageCounts = getDealsCountByExistingStages($connection, $selectedDate['date_start'], $selectedDate['date_end']);
 
-    // ИСПРАВЛЕНО: скобки вокруг каждого ?? — иначе ?? применяется ко всей сумме
     $row2 = ($stageCounts['by_stage']['C29:NEW']['count']              ?? 0)
         + ($stageCounts['by_stage']['C29:PREPARATION']['count']       ?? 0)
         + ($stageCounts['by_stage']['C29:PREPAYMENT_INVOIC']['count'] ?? 0);
@@ -202,13 +244,7 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
         $lineheighttitle = '18pt';
     }
 
-    // ------------------------------------------------------------------
-    // Заголовок. В script/PDF-режиме (в т.ч. запуск из консоли) используем
-    // обычные пробелы вместо &nbsp; — чтобы избежать нежелательных переносов
-    // и проблем с отрисовкой в Dompdf/headless-браузерах.
-    // ------------------------------------------------------------------
     $dtStart = new DateTime($selectedDate['date_start']);
-    //$dtStart->modify('+2 days');
     $titlePeriodStart = $dtStart->format('d.m.Y');
     $titlePeriodEnd   = (new DateTime($selectedDate['date_end']))->format('d.m.Y');
 
@@ -398,9 +434,8 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
                 }
 
                 .legend_table_managers table td p{
-                                        padding:0 !important;
-                                        margin:0;
-                   
+                    padding:0 !important;
+                    margin:0;
                 }
             </style>
         </head>
@@ -426,7 +461,7 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
         <td>Клиент</td>
     </tr>
     <tr>
-        <td colspan="2" class="bold">Всего за неделю</td>
+        <td colspan="2" class="bold">' . $totalRowTitle . '</td>
         <td class="bold">' . $selectedDate["TOTAL_LEADS"] . '</td>
         <td class="bold">' . $selectedDate["COUNT_SUCCESS_LEADS"] . '</td>
         <td class="bold">' . ($selectedDate["AWAIT_MANAGERS"] ?? 0) . '</td>
@@ -555,8 +590,6 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
   </tbody>
 </table>
 
-
-
             <div class="subtitle">В том числе по менеджерам*</div>
              <table style="margin-bottom:5px;">
                 <tr>
@@ -568,17 +601,14 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
             </table>
 
             <div class="legend_table_managers">
-                            <table>
-                                <tr>
-                                    <td><p><b>I</b> - Контакт/компания</p></td>
-                                    <td><p><b>II</b> - Стадия 2 ВП</p></td>
-                                    <td><p><b>III</b> - Стадия 3 ВП</p></td>
-                                </tr>
-                            </table>
-                                                
-                        
-                        
-                        </div>
+                <table>
+                    <tr>
+                        <td><p><b>I</b> - Контакт/компания</p></td>
+                        <td><p><b>II</b> - Стадия 2 ВП</p></td>
+                        <td><p><b>III</b> - Стадия 3 ВП</p></td>
+                    </tr>
+                </table>
+            </div>
 
 <table class="managers_table">
     <tr>
@@ -603,12 +633,7 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
    ' . $managersHtml . '
 </table>
 
-
-
-
-                        <p class="quote" style="font-style:italic; text-align:center; font-size:8pt; margin:0;">' . htmlspecialchars($quoteText) . '</p>
-                        
-
+            <p class="quote" style="font-style:italic; text-align:center; font-size:8pt; margin:0;">' . htmlspecialchars($quoteText) . '</p>
             ';
 
     if ($pdf) {
@@ -618,7 +643,6 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
             </div>';
     }
 
-    // $charts по умолчанию [] — предупреждений при foreach(null) не будет
     foreach ($charts as $chart) {
         $chartId   = htmlspecialchars($chart['id']);
         $imageData = $chart['data'];
@@ -631,11 +655,11 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
 
         $chartTitle = '';
         if ($chartId == 'DoughnutChart') {
-            $chartTitle = '<h3 style="text-align:center;' . $fontsize . '">Количество лидов по разделам за отчетную неделю</h3>';
+            $chartTitle = '<h3 style="text-align:center;' . $fontsize . '">Количество лидов по разделам за ' . $periodGenitive . '</h3>';
         } else if ($chartId == 'LineChartSumLeads') {
             $chartTitle = '<h3 style="text-align: center;' . $fontsize . '">Динамика количества лидов</h3>';
         } else if ($chartId == 'HorizontalGisto') {
-            $chartTitle = '<h3 style="text-align: center;' . $fontsize . '">Динамика количества лидов по менеджерам (за&nbsp;последние&nbsp;4&nbsp;отчетные&nbsp;недели)</h3>';
+            $chartTitle = '<h3 style="text-align: center;' . $fontsize . '">Динамика количества лидов по менеджерам (' . $last4Label . ')</h3>';
         } else if ($chartId == 'DepartmentAbsoluteChart') {
             $chartTitle = '<h3 style="text-align: center;' . $fontsize . '">Динамика распределения лидов по отделам, шт</h3>';
         } else if ($chartId == 'DepartmentLineChart') {
@@ -650,23 +674,16 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
             ';
     }
 
-
-
     if ($pdf) {
         $html .= ' <div style="margin-top:20pt; margin-bottom:30pt;">
                 <div class="table-wrapper">
                     <h3 style="text-align:center; margin-bottom:8pt;' . $fontsize . '">Статистика по выставленным КП*</h3>
-                    <p style="font-style:italic; text-align:center; font-size:8pt; margin:0; margin-bottom:10px;">* Данные неточные, необходимо скорректировать механизм обработки КП. Сейчас отображаются данные сделок, попавших на стадию ТКП, а также те, которые эту стадию пропустили (за исключением забракованных сделок) за прошлую отчетную неделю.</p>
+                    <p style="font-style:italic; text-align:center; font-size:8pt; margin:0; margin-bottom:10px;">* Данные неточные, необходимо скорректировать механизм обработки КП. Сейчас отображаются данные сделок, попавших на стадию ТКП, а также те, которые эту стадию пропустили (за исключением забракованных сделок) за ' . $periodGenitive . '.</p>
             ' . $tablekp . '
             </div>
             </div>';
     }
 
-
-    // --- Настройки WS (правьте под свой сервер) -------------------------
-    // Если WS-сервер за nginx reverse-proxy на том же хосте:
-    //   wss://portal.example.com/ws/follow   (HTTPS-сайт → обязательно wss)
-    //   ws://portal.example.com/ws/follow    (HTTP-сайт)
     $wsProto = 'wss';
     $wsHost  = 'b24.flotenk.ru:8081';
     $wsPath  = '/ws/follow';
@@ -691,7 +708,6 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
         if (countLeadsSpan) countLeadsSpan.textContent = openUsers.length;
     }
 
-    // Полная сверка с сервером — на случай пропущенных сообщений
     function refresh() {
         if (refreshing) return;
         refreshing = true;
@@ -724,11 +740,8 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
             var uid2 = msg.userId != null ? String(msg.userId) : null;
             if (uid2) { openUsers = openUsers.filter(function (x) { return x !== uid2; }); render(); }
         } else if (command === "state") {
-            // Полный снапшот от сервера: {command:"state", users:[...]}
             openUsers = (msg.users || []).map(String);
             render();
-        } else if (command === "pong") {
-            // ignore
         }
     }
 
@@ -748,15 +761,13 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
         try {
             ws = new WebSocket(WS_URL);
         } catch (e) {
-            console.error("[follow] WS init error:", e);
             scheduleReconnect();
             return;
         }
 
         ws.onopen = function () {
             reconnectDelay = 1000;
-            refresh(); // сверка с сервером сразу после подключения
-            // heartbeat каждые 25 сек, чтобы прокси не рвал idle-соединение
+            refresh();
             if (heartbeatTimer) clearInterval(heartbeatTimer);
             heartbeatTimer = setInterval(function () {
                 if (ws && ws.readyState === WebSocket.OPEN) {
@@ -777,12 +788,9 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
             scheduleReconnect();
         };
 
-        ws.onerror = function () {
-            /* onclose сработает следом */
-        };
+        ws.onerror = function () {};
     }
 
-    // Публичный API — если понадобится отправить что-то с клиента
     window.followWs = {
         get socket() { return ws; },
         isOpen:  function () { return !!(ws && ws.readyState === WebSocket.OPEN); },
@@ -793,13 +801,10 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
     };
 
     render();
-    refresh();     // начальная синхронизация
-    connect();     // постоянное WS-соединение
-
-    // Страховка: даже если WS пропустил события — раз в 10 с поллим REST
+    refresh();
+    connect();
     setInterval(refresh, 10000);
 
-    // При возврате на вкладку — переподключиться и свериться
     document.addEventListener("visibilitychange", function () {
         if (!document.hidden) {
             refresh();
@@ -810,8 +815,6 @@ function getHtml($managersHtml, $data, $tablekp, $leads_sources, $charts = [], $
 </script>';
 
     $html .= $script;
-
-
 
     if ($ownConn) {
         mysqli_close($connection);
@@ -938,6 +941,21 @@ function getSources($startStr = null, $endStr = null)
         'WEBFORM',
         'CALLBACK',
         'BOOKING',
+        'UC_ISC9AH',
+        'UC_4FKK4N',
+        'UC_8O2ILL',
+        'UC_5PPWTM',
+        'UC_VZERRS',
+        'UC_DBVHBP',
+        'UC_RQR0WO',
+        'UC_47MFHS',
+        'REPEAT_SALE',
+        'UC_G5SKER',
+        'CRM-форма: химстойкие ёмкости',
+        'UC_XP8P33',
+        'UC_EPUE5M',
+        'UC_9AB57G',
+        'UC_ST5BNK',
     ];
 
     if ($startStr === null) {

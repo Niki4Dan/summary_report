@@ -6,7 +6,9 @@ define('NO_KEEP_STATISTIC', true);
 define('NO_AGENT_CHECK', true);
 define('NO_LANG_FILES', true);
 
-
+if (isset($_GET['pdf']) || isset($_GET['script'])) {
+    define("NOT_CHECK_PERMISSIONS", true);
+}
 
 $GLOBALS['RAW_POST_BODY'] = file_get_contents('php://input');
 require($_SERVER['DOCUMENT_ROOT'] . '/bitrix/modules/main/include/prolog_before.php');
@@ -24,16 +26,6 @@ if (isset($_GET['pdf'])) {
     }
 } else {
     $isPdf = false;
-}
-
-if (isset($_GET['script'])) {
-    if ($_GET['script'] == 1) {
-        $isScript = true;
-    } else {
-        $isScript = false;
-    }
-} else {
-    $isScript = false;
 }
 
 
@@ -72,19 +64,115 @@ if (!$connection) {
 /*   echo "Успешное подключение к базе данных!"; */
 mysqli_set_charset($connection, "utf8mb4");
 
+
+// Определяем режим: week | month | year
+$mode = $_GET['mode'] ?? 'week';
+if (!in_array($mode, ['week', 'month', 'quarter', 'year'], true)) {
+    $mode = 'week';
+}
+
+if (!isset($_GET['mode']) && isset($_GET['date_start'], $_GET['date_end'])) {
+    $d1 = strtotime($_GET['date_start']);
+    $d2 = strtotime($_GET['date_end']);
+    $daysDiff = ($d2 - $d1) / 86400;
+    if ($daysDiff > 300) {
+        $mode = 'year';
+    } elseif ($daysDiff > 70) {
+        $mode = 'quarter';
+    } elseif ($daysDiff > 20) {
+        $mode = 'month';
+    } else {
+        $mode = 'week';
+    }
+    $_GET['mode'] = $mode;
+}
+
+// Загружаем все доступные периоды из БД и распределяем по вкладкам
+// Недели берём из БД
+$sqlGetDates = "SELECT DISTINCT date_start, date_end FROM summary_report_dev ORDER BY date_start DESC;";
+$resultDates = mysqli_query($connection, $sqlGetDates);
+$weekDates = [];
+while ($row = mysqli_fetch_assoc($resultDates)) {
+    $diffDays = (strtotime($row['date_end']) - strtotime($row['date_start'])) / 86400;
+    if ($diffDays <= 20) {
+        $weekDates[] = $row;
+    }
+}
+
+// Месяцы генерируем календарно от текущего вниз до января 2026
+$monthDates = [];
+$mIter = new DateTime(date('Y-m-01 00:00:00'));
+$mMin  = new DateTime('2026-01-01 00:00:00');
+while ($mIter >= $mMin) {
+    $monthDates[] = [
+        'date_start' => $mIter->format('Y-m-01 00:00:00'),
+        'date_end'   => $mIter->format('Y-m-t 23:59:59'),
+    ];
+    $mIter->modify('-1 month');
+}
+
+// Кварталы генерируем календарно от текущего вниз до I квартала 2026
+$quarterDates = [];
+$curY = (int)date('Y');
+$curQ = (int)ceil((int)date('n') / 3);
+
+$qNames = [
+    1 => 'I (Январь, Февраль, Март)',
+    2 => 'II (Апрель, Май, Июнь)',
+    3 => 'III (Июль, Август, Сентябрь)',
+    4 => 'IV (Октябрь, Ноябрь, Декабрь)',
+];
+
+for ($y = $curY; $y >= 2026; $y--) {
+    $maxQ = ($y === $curY) ? $curQ : 4;
+    for ($q = $maxQ; $q >= 1; $q--) {
+        $mStart = ($q - 1) * 3 + 1;
+        $mEnd   = $q * 3;
+        $dtS = new DateTime(sprintf('%04d-%02d-01 00:00:00', $y, $mStart));
+        $dtE = new DateTime(sprintf('%04d-%02d-01 23:59:59', $y, $mEnd));
+        $dtE->modify('last day of this month');
+
+        $quarterDates[] = [
+            'date_start' => $dtS->format('Y-m-d 00:00:00'),
+            'date_end'   => $dtE->format('Y-m-d 23:59:59'),
+            'label'      => $qNames[$q] . ' ' . $y,
+        ];
+    }
+}
+
+// Годы генерируем календарно от текущего вниз до 2026
+$yearDates = [];
+for ($y = $curY; $y >= 2026; $y--) {
+    $yearDates[] = [
+        'date_start' => "{$y}-01-01 00:00:00",
+        'date_end'   => "{$y}-12-31 23:59:59",
+    ];
+}
+
+// Если открыли ?mode=month, quarter или year без date_start — подставляем самый свежий период
+if (!isset($_GET['date_start']) && $mode === 'month' && !empty($monthDates)) {
+    $_GET['date_start'] = $monthDates[0]['date_start'];
+    $_GET['date_end']   = $monthDates[0]['date_end'];
+} elseif (!isset($_GET['date_start']) && $mode === 'quarter' && !empty($quarterDates)) {
+    $_GET['date_start'] = $quarterDates[0]['date_start'];
+    $_GET['date_end']   = $quarterDates[0]['date_end'];
+} elseif (!isset($_GET['date_start']) && $mode === 'year' && !empty($yearDates)) {
+    $_GET['date_start'] = $yearDates[0]['date_start'];
+    $_GET['date_end']   = $yearDates[0]['date_end'];
+}
+
 $refreshState      = 'none';      // none | started | already-running | debounced | unavailable
 $refreshStartedAt  = 0;
 
 if (
     ($_SERVER['REQUEST_METHOD'] ?? '') === 'GET'
     && !$isPdf
-    && !isset($_GET['script'])       // PDF-режим не трогаем
+    && !isset($_GET['script'])
     && isset($_GET['date_start'])
 ) {
-    // Начало текущей недели (Sat..Fri от «сегодня»)
     $_now          = new DateTime();
-    $_dow          = (int)$_now->format('N');          // 1..7
-    $_daysSinceSat = ($_dow + 1) % 7;                  // 0 для Sat, 1 для Sun, ...
+    $_dow          = (int)$_now->format('N');
+    $_daysSinceSat = ($_dow + 1) % 7;
     $_curStart     = clone $_now;
     if ($_daysSinceSat > 0) {
         $_curStart->modify("-{$_daysSinceSat} days");
@@ -92,28 +180,52 @@ if (
     $_curStart->setTime(0, 0, 0);
     $_curStartStr  = $_curStart->format('Y-m-d H:i:s');
 
-    // Триггерим только когда открыта именно текущая неделя
-    if ($_GET['date_start'] === $_curStartStr) {
-        $runningFlag  = __DIR__ . '/current_week_refresh.running';
-        $debounceLock = __DIR__ . '/current_week_refresh.lock';
+    $needRefresh = false;
+
+    if ($mode === 'week') {
+        $needRefresh = ($_GET['date_start'] === $_curStartStr);
+    } elseif (in_array($mode, ['month', 'quarter', 'year'], true)) {
+        if ($mode === 'month') {
+            $curPeriodStart = $_now->format('Y-m-01 00:00:00');
+        } elseif ($mode === 'quarter') {
+            $curQ = (int)ceil((int)$_now->format('n') / 3);
+            $curQStartMonth = str_pad((string)(($curQ - 1) * 3 + 1), 2, '0', STR_PAD_LEFT);
+            $curPeriodStart = $_now->format("Y-{$curQStartMonth}-01 00:00:00");
+        } else {
+            $curPeriodStart = $_now->format('Y-01-01 00:00:00');
+        }
+
+        if ($_GET['date_start'] === $curPeriodStart) {
+            $needRefresh = true;
+        } else {
+            $dsEsc = mysqli_real_escape_string($connection, $_GET['date_start']);
+            $deEsc = mysqli_real_escape_string($connection, $_GET['date_end'] ?? '');
+            $qCheck = mysqli_query($connection, "SELECT is_completed FROM summary_report_dev WHERE date_start = '{$dsEsc}' AND date_end = '{$deEsc}' LIMIT 1");
+            $rCheck = $qCheck ? mysqli_fetch_assoc($qCheck) : null;
+            if (!$rCheck || (int)$rCheck['is_completed'] === 0) {
+                $needRefresh = true;
+            }
+        }
+    }
+
+    if ($needRefresh) {
+        $runningFlag  = __DIR__ . "/refresh_{$mode}.running";
+        $debounceLock = __DIR__ . "/refresh_{$mode}.lock";
         $getDataPath  = __DIR__ . '/get_data.php';
         $debounceSec  = 60;
 
-        // Чистим залежавшиеся флаги
-        if (file_exists($runningFlag) && (time() - filemtime($runningFlag)) > 300) {
+        if (file_exists($runningFlag) && (time() - filemtime($runningFlag)) > 360) {
             @unlink($runningFlag);
         }
-        $staleLock = __DIR__ . '/summary_report.lock';
-        if (file_exists($staleLock) && (time() - filemtime($staleLock)) > 300) {
+        $staleLock = __DIR__ . "/summary_report_{$mode}.lock";
+        if (file_exists($staleLock) && (time() - filemtime($staleLock)) > 360) {
             @unlink($staleLock);
         }
 
         if (file_exists($runningFlag)) {
-            // Уже идёт (наш предыдущий запрос или cron) — просто поллим
             $refreshState     = 'already-running';
             $refreshStartedAt = (int)filemtime($runningFlag);
         } elseif (file_exists($debounceLock) && (time() - filemtime($debounceLock)) < $debounceSec) {
-            // Недавно обновляли — данные достаточно свежие
             $refreshState = 'debounced';
         } else {
             $execDisabled = in_array(
@@ -127,7 +239,6 @@ if (
                 @touch($debounceLock);
                 @touch($runningFlag);
 
-                // Путь к PHP CLI
                 $phpBinary = PHP_BINARY;
                 if (empty($phpBinary) || !is_executable($phpBinary)) {
                     $phpBinary = PHP_BINDIR . '/php';
@@ -136,13 +247,15 @@ if (
                     $phpBinary = 'php';
                 }
 
-                // $inner: запуск с timeout + гарантированная очистка флага после выхода
-                $inner = 'timeout 120 '
+                $timeoutSec = ($mode === 'week') ? 120 : 300;
+                $inner = "timeout {$timeoutSec} "
                     . escapeshellarg($phpBinary) . ' '
-                    . escapeshellarg($getDataPath)
+                    . escapeshellarg($getDataPath) . ' '
+                    . escapeshellarg("mode={$mode}") . ' '
+                    . escapeshellarg("date_start=" . $_GET['date_start']) . ' '
+                    . escapeshellarg("date_end=" . ($_GET['date_end'] ?? ''))
                     . ' > /dev/null 2>&1; rm -f ' . escapeshellarg($runningFlag);
 
-                // nohup + </dev/null: отвязываем от SIGHUP/STDIN Apache-воркера
                 $cmd = 'nohup sh -c ' . escapeshellarg($inner)
                     . ' < /dev/null > /dev/null 2>&1 &';
 
@@ -152,24 +265,20 @@ if (
                 $refreshStartedAt = time();
             }
         }
-
-
-
-
-
-
-        $userIds = [];
-        try {
-            $redis = new Redis();
-            $redis->connect('127.0.0.1', 6379, 1.0);
-            $userIds = $redis->smembers('follow:active_users') ?: [];
-            $userIds = array_values(array_map('intval', $userIds));
-            $redis->close();
-        } catch (\Throwable $e) { /* отдадим пустой список, дальше refresh синхронизирует */
-        }
-
-        $userIdsJson = json_encode($userIds, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
     }
+
+    // Блок Redis оставляем без изменений
+    $userIds = [];
+    try {
+        $redis = new Redis();
+        $redis->connect('127.0.0.1', 6379, 1.0);
+        $userIds = $redis->smembers('follow:active_users') ?: [];
+        $userIds = array_values(array_map('intval', $userIds));
+        $redis->close();
+    } catch (\Throwable $e) {
+    }
+
+    $userIdsJson = json_encode($userIds, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
 }
 
 
@@ -211,11 +320,23 @@ if (isset($_GET['date_start']) && isset($_GET['date_end'])) {
                 $sources = ['leadsWithSources' => [], 'sourceStatistics' => ['TOTAL_COUNT' => 0]];
             }
         } else {
-            // Для остальных недель отнимаем недели
-            $start->modify("-{$i} weeks");
-            $end->modify("-{$i} weeks");
+            if ($mode === 'month') {
+                $start->modify("first day of -{$i} months");
+                $end = clone $start;
+                $end->modify("last day of this month");
+            } elseif ($mode === 'quarter') {
+                $monthsBack = $i * 3;
+                $start->modify("first day of -{$monthsBack} months");
+                $end = (clone $start)->modify('+2 months')->modify('last day of this month');
+            } elseif ($mode === 'year') {
+                $start->modify("-{$i} years");
+                $end->modify("-{$i} years");
+            } else {
+                $start->modify("-{$i} weeks");
+                $end->modify("-{$i} weeks");
+            }
             $startStr = $start->format('Y-m-d 00:00:00');
-            $endStr = $end->format('Y-m-d 23:59:59');
+            $endStr   = $end->format('Y-m-d 23:59:59');
         }
 
 
@@ -269,10 +390,7 @@ if (isset($_GET['date_start']) && isset($_GET['date_end'])) {
     }
 
 
-    $hasData = true;
-    if ($dataTmp[1]["TOTAL_LEADS"] == 0) {
-        $hasData = false;
-    }
+    $hasData = ($dataTmp[0]["TOTAL_LEADS"] > 0 || in_array($mode, ['month', 'quarter', 'year'], true));
 } else {
     for ($i = 1; $i <= $weeks; $i++) {
         $start = clone $baseStart;
@@ -379,7 +497,37 @@ unset($row);
 
 <?
 
+function formatPeriodShortLabel($dateStartStr, $dateEndStr, $mode)
+{
+    $monthsRu = [
+        1 => 'январь',
+        2 => 'февраль',
+        3 => 'март',
+        4 => 'апрель',
+        5 => 'май',
+        6 => 'июнь',
+        7 => 'июль',
+        8 => 'август',
+        9 => 'сентябрь',
+        10 => 'октябрь',
+        11 => 'ноябрь',
+        12 => 'декабрь'
+    ];
+    $dtStart = new DateTime($dateStartStr);
+    $dtEnd   = new DateTime($dateEndStr);
 
+    if ($mode === 'month') {
+        $m = (int)$dtStart->format('n');
+        return $monthsRu[$m] . ' ' . $dtStart->format('Y');
+    } elseif ($mode === 'quarter') {
+        $roman = [1 => 'I', 2 => 'II', 3 => 'III', 4 => 'IV'];
+        $q = (int)ceil((int)$dtStart->format('n') / 3);
+        return $roman[$q] . ' кв. ' . $dtStart->format('Y');
+    } elseif ($mode === 'year') {
+        return $dtStart->format('Y') . ' год';
+    }
+    return $dtStart->format('d') . ' - ' . $dtEnd->format('d.m');
+}
 
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -412,7 +560,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 // Если это GET запрос - выводим HTML
 if ($_SERVER['REQUEST_METHOD'] === 'GET') {
-
+    $periodGenitive = match ($mode) {
+        'month'   => 'отчетный месяц',
+        'quarter' => 'отчетный квартал',
+        'year'    => 'отчетный год',
+        default   => 'отчетную неделю',
+    };
+    $last4Label = match ($mode) {
+        'month'   => 'за&nbsp;последние&nbsp;4&nbsp;отчетных&nbsp;месяца',
+        'quarter' => 'за&nbsp;последние&nbsp;4&nbsp;квартала',
+        'year'    => 'за&nbsp;последние&nbsp;4&nbsp;года',
+        default   => 'за&nbsp;последние&nbsp;4&nbsp;отчетные&nbsp;недели',
+    };
+    $xAxisTitle = match ($mode) {
+        'month'   => 'Месяцы',
+        'quarter' => 'Кварталы',
+        'year'    => 'Годы',
+        default   => 'Недели',
+    };
 ?>
     <!DOCTYPE html>
     <html>
@@ -748,6 +913,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             .pb-inside {
                 page-break-inside: avoid;
             }
+
+
+            .selectButtons {
+                display: flex;
+                flex-direction: column;
+                gap: 4px;
+                margin-bottom: 10px;
+            }
+
+            .selectTab {
+                padding: 7px 10px;
+                text-align: center;
+                border: 1px solid #009355;
+                border-radius: 4px;
+                background: #f4fbf8;
+                color: #009355;
+                font-weight: bold;
+                font-size: 13px;
+                cursor: pointer;
+            }
+
+            .selectTab.active {
+                background: #009355;
+                color: #ffffff;
+            }
+
+            .date-menu.hidden {
+                display: none;
+            }
         </style>
 
     </head>
@@ -792,7 +986,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             $sources,
             [],
             $isPdf,
-            $isScript,
             $connection,
             $userIdsJson
         );
@@ -806,17 +999,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         ?>
         <div class="dashboard">
             <?php if (!$isPdf) {
-                $sqlGetDates = "SELECT DISTINCT date_start, date_end FROM summary_report_dev ORDER BY date_start DESC;";
-                $resultDates = mysqli_query($connection, $sqlGetDates);
-
-                $dateArray = array();
-
-                while ($row = mysqli_fetch_assoc($resultDates)) {
-                    $dateArray[] = $row;
-                }
-
-
                 mysqli_close($connection);
+                $monthsRu = [
+                    1 => 'январь',
+                    2 => 'февраль',
+                    3 => 'март',
+                    4 => 'апрель',
+                    5 => 'май',
+                    6 => 'июнь',
+                    7 => 'июль',
+                    8 => 'август',
+                    9 => 'сентябрь',
+                    10 => 'октябрь',
+                    11 => 'ноябрь',
+                    12 => 'декабрь'
+                ];
             ?>
 
 
@@ -830,45 +1027,73 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
 
                 <!-- Оверлей для затемнения -->
                 <div class="menu-overlay" id="menuOverlay"></div>
-
                 <div class="sitebar-menu" id="dateSidebar">
                     <div class="selectButtons">
-                        <div class="selectDays active">По неделям</div>
-                        <div class="selectMounths">По месяцам</div>
+                        <div class="selectTab selectDays <?= $mode === 'week' ? 'active' : '' ?>" data-target="week">По неделям</div>
+                        <div class="selectTab selectMounths <?= $mode === 'month' ? 'active' : '' ?>" data-target="month">По месяцам</div>
+                        <div class="selectTab selectQuarters <?= $mode === 'quarter' ? 'active' : '' ?>" data-target="quarter" onclick="e.preventDefault()">По кварталам</div>
+                        <div class="selectTab selectYears <?= $mode === 'year' ? 'active' : '' ?>" data-target="year">По годам</div>
                     </div>
-                    <ul class="date-menu">
-                        <?php
-                        foreach ($dateArray as $date) {
 
+                    <ul class="date-menu <?= $mode !== 'week' ? 'hidden' : '' ?>" id="menu-week">
+                        <?php foreach ($weekDates as $date):
                             $date_start = DateTime::createFromFormat('Y-m-d H:i:s', $date['date_start']);
-                            $date_end = DateTime::createFromFormat('Y-m-d H:i:s', $date['date_end']);
-
-                            $displayStart = clone $date_start;
-                            //$displayStart->modify('+2 days');
-                            $dateText = $displayStart->format('d.m');
-
-
-                            $startStr = $date_start->format('Y-m-d 00:00:00');
-                            $endStr = $date_end->format('Y-m-d 23:59:59');
+                            $date_end   = DateTime::createFromFormat('Y-m-d H:i:s', $date['date_end']);
+                            $startStr   = $date_start->format('Y-m-d 00:00:00');
+                            $endStr     = $date_end->format('Y-m-d 23:59:59');
+                            $isActive   = ($mode === 'week' && isset($_GET['date_start']) && urldecode($_GET['date_start']) === $startStr);
                         ?>
-                            <li class="date-menu-item <?php
-                                                        $isActive = false;
-                                                        if (isset($_GET['date_start'])) {
-                                                            // Декодируем URL-параметр
-                                                            $getDate = urldecode($_GET['date_start']);
-                                                            $getDateTime = DateTime::createFromFormat('Y-m-d H:i:s', $getDate);
-                                                            if ($getDateTime && $getDateTime->format('Y-m-d') == $date_start->format('Y-m-d')) {
-                                                                $isActive = true;
-                                                            }
-                                                        }
-                                                        echo $isActive ? 'active' : '';
-                                                        ?>" onclick="window.location.href='?date_start=<?php echo urlencode($startStr); ?>&date_end=<?php echo urlencode($endStr); ?>'">
-                                <?= $dateText . ' - ' . $date_end->format('d.m.Y') ?>
+                            <li class="date-menu-item <?= $isActive ? 'active' : '' ?>"
+                                onclick="window.location.href='?mode=week&date_start=<?= urlencode($startStr) ?>&date_end=<?= urlencode($endStr) ?>'">
+                                <?= $date_start->format('d.m') . ' - ' . $date_end->format('d.m.Y') ?>
                             </li>
+                        <?php endforeach; ?>
+                    </ul>
 
-                        <? }
-
+                    <ul class="date-menu <?= $mode !== 'month' ? 'hidden' : '' ?>" id="menu-month">
+                        <?php foreach ($monthDates as $date):
+                            $date_start = DateTime::createFromFormat('Y-m-d H:i:s', $date['date_start']);
+                            $date_end   = DateTime::createFromFormat('Y-m-d H:i:s', $date['date_end']);
+                            $startStr   = $date_start->format('Y-m-d 00:00:00');
+                            $endStr     = $date_end->format('Y-m-d 23:59:59');
+                            $mNum       = (int)$date_start->format('n');
+                            $labelMonth = $monthsRu[$mNum] . ' ' . $date_start->format('Y');
+                            $isActive   = ($mode === 'month' && isset($_GET['date_start']) && urldecode($_GET['date_start']) === $startStr);
                         ?>
+                            <li class="date-menu-item <?= $isActive ? 'active' : '' ?>"
+                                onclick="window.location.href='?mode=month&date_start=<?= urlencode($startStr) ?>&date_end=<?= urlencode($endStr) ?>'">
+                                <?= htmlspecialchars($labelMonth) ?>
+                            </li>
+                        <?php endforeach; ?>
+                    </ul>
+
+                    <ul class="date-menu <?= $mode !== 'quarter' ? 'hidden' : '' ?>" id="menu-quarter">
+                        <?php foreach ($quarterDates as $date):
+                            $startStr = $date['date_start'];
+                            $endStr   = $date['date_end'];
+                            $isActive = ($mode === 'quarter' && isset($_GET['date_start']) && urldecode($_GET['date_start']) === $startStr);
+                        ?>
+                            <li class="date-menu-item <?= $isActive ? 'active' : '' ?>"
+                                onclick="window.location.href='?mode=quarter&date_start=<?= urlencode($startStr) ?>&date_end=<?= urlencode($endStr) ?>'">
+                                <?= htmlspecialchars($date['label']) ?>
+                            </li>
+                        <?php endforeach; ?>
+                    </ul>
+
+                    <ul class="date-menu <?= $mode !== 'year' ? 'hidden' : '' ?>" id="menu-year">
+                        <?php foreach ($yearDates as $date):
+                            $date_start = DateTime::createFromFormat('Y-m-d H:i:s', $date['date_start']);
+                            $date_end   = DateTime::createFromFormat('Y-m-d H:i:s', $date['date_end']);
+                            $startStr   = $date_start->format('Y-m-d 00:00:00');
+                            $endStr     = $date_end->format('Y-m-d 23:59:59');
+                            $labelYear  = $date_start->format('Y') . ' год';
+                            $isActive   = ($mode === 'year' && isset($_GET['date_start']) && urldecode($_GET['date_start']) === $startStr);
+                        ?>
+                            <li class="date-menu-item <?= $isActive ? 'active' : '' ?>"
+                                onclick="window.location.href='?mode=year&date_start=<?= urlencode($startStr) ?>&date_end=<?= urlencode($endStr) ?>'">
+                                <?= htmlspecialchars($labelYear) ?>
+                            </li>
+                        <?php endforeach; ?>
                     </ul>
                 </div>
             <?php } ?>
@@ -898,9 +1123,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                         ?>
 
                         <?= $htmlReport  ?>
-                        <div style="margin-top:20pt;">
-                            <?= getSourcesTableHTML($sources, false) ?>
-                        </div>
+                        <? if ($isWeb) { ?>
+                            <div style="margin-top:20pt;">
+                                <?= getSourcesTableHTML($sources, false) ?>
+                            </div>
+                        <? } ?>
                         <div class="no-parted pb-before pb-inside">
                             <h3 style="text-align: center;">Динамика количества лидов</h3>
                             <div class="chart-wrapper" style="padding-top:0;">
@@ -908,13 +1135,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                             </div>
                         </div>
                         <div class="no-parted">
-                            <h3 style="text-align: center;">Количество лидов по отделам за отчетную неделю</h3>
+                            <h3 style="text-align: center;">Количество лидов по отделам за <?= $periodGenitive ?></h3>
+
                             <div class="chart-wrapper">
                                 <canvas id="DoughnutChart" style="width: 100% !important; height: 400px !important;"></canvas>
                             </div>
                         </div>
                         <div class="no-parted">
-                            <h3 style="text-align: center;">Динамика количества лидов по менеджерам (за&nbsp;последние&nbsp;4&nbsp;отчетные&nbsp;недели)</h3>
+                            <h3 style="text-align: center;">Динамика количества лидов по менеджерам (<?= $last4Label ?>)</h3>
+
                             <div class="chart-wrapper">
                                 <canvas id="HorizontalGisto"></canvas>
                             </div>
@@ -942,7 +1171,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                         <div style="margin-top:20pt; margin-bottom:30pt;">
                             <div class="table-wrapper">
                                 <h3 style="text-align:center; margin-bottom:8pt;">Статистика по выставленным КП*</h3>
-                                <p style="font-style:italic; text-align:center; font-size:8pt; margin:0; margin-bottom:10px;">* Данные неточные, необходимо скорректировать механизм обработки КП. Сейчас отображаются данные сделок, попавших на стадию ТКП, а также те, которые эту стадию пропустили (за исключением забракованных сделок) за прошлую отчетную неделю.</p>
+                                <p style="font-style:italic; text-align:center; font-size:8pt; margin:0; margin-bottom:10px;">* Данные неточные, необходимо скорректировать механизм обработки КП. Сейчас отображаются данные сделок, попавших на стадию ТКП, а также те, которые эту стадию пропустили (за исключением забракованных сделок) за <?= $periodGenitive ?>.</p>
                                 <?= $htmlTableKP ?>
 
 
@@ -1091,7 +1320,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
 
 
                         <?= $htmlReport  ?>
-
+                        <div style="margin-top:20pt;">
+                            <?= getSourcesTableHTML($sources, false) ?>
+                        </div>
                         <table style="padding: 0; border:none; ">
                             <tr style="padding: 0; border:none;">
                                 <td style="padding: 0; width:65%; border:none; vertical-align:top;">
@@ -1101,7 +1332,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                                     </div>
                                 </td>
                                 <td style="padding: 0; width:35%; border:none; vertical-align:top;">
-                                    <h3 style="text-align: center;">Количество лидов по отделам за&nbsp;отчетную&nbsp;неделю</h3>
+                                    <h3 style="text-align: center;">Количество лидов по отделам за&nbsp;<?= str_replace(' ', '&nbsp;', $periodGenitive) ?></h3>
+
                                     <div class="chart-wrapper">
                                         <canvas id="DoughnutChart" style="width: 100% !important; height: 400px !important;"></canvas>
                                     </div>
@@ -1110,7 +1342,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
 
                         </table>
                         <div class="no-parted">
-                            <h3 style="text-align: center;">Динамика количества лидов по менеджерам (за&nbsp;последние&nbsp;4&nbsp;отчетные&nbsp;недели)</h3>
+                            <h3 style="text-align: center;">Динамика количества лидов по менеджерам (<?= $last4Label ?>)</h3>
                             <div class="chart-wrapper">
                                 <canvas id="HorizontalGisto"></canvas>
                             </div>
@@ -1137,7 +1369,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                         <div style="margin-top:20pt; margin-bottom:30pt;">
                             <div class="table-wrapper">
                                 <h3 style="text-align:center; margin-bottom:8pt;">Статистика по выставленным КП*</h3>
-                                <p style="font-style:italic; text-align:center; font-size:8pt; margin:0; margin-bottom:10px;">* Данные неточные, необходимо скорректировать механизм обработки КП. Сейчас отображаются данные сделок, попавших на стадию ТКП, а также те, которые эту стадию пропустили (за исключением забракованных сделок) за прошлую отчетную неделю.</p>
+                                <p style="font-style:italic; text-align:center; font-size:8pt; margin:0; margin-bottom:10px;">* Данные неточные, необходимо скорректировать механизм обработки КП. Сейчас отображаются данные сделок, попавших на стадию ТКП, а также те, которые эту стадию пропустили (за исключением забракованных сделок) за <?= $periodGenitive ?>.</p>
                                 <?= $htmlTableKP ?>
 
 
@@ -1321,16 +1553,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         $iStart = isset($_GET['date_start']) ? 3 : 4;
         $iEnd = isset($_GET['date_start']) ? 0 : 1;
 
-        for ($i = $iStart; $i >= $iEnd; $i--): ?>
-            var label = getDayFromDate("<?= $dataTmp[$i]["date_start"] ?>") +
-                ' - ' +
-                getDayMonthFormatted("<?= $dataTmp[$i]["date_end"] ?>");
-            labels.push(
-                label
-            );
-            data.push(<?= $dataTmp[$i]["TOTAL_LEADS"] ?>);
-
-
+        for ($i = $iStart; $i >= $iEnd; $i--):
+            $lbl = formatPeriodShortLabel($dataTmp[$i]["date_start"], $dataTmp[$i]["date_end"], $mode);
+        ?>
+            labels.push(<?= json_encode($lbl, JSON_UNESCAPED_UNICODE) ?>);
+            data.push(<?= (int)$dataTmp[$i]["TOTAL_LEADS"] ?>);
         <?php endfor; ?>
 
 
@@ -1364,9 +1591,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
 
 
         const periods = [
-            <?php for ($i = $iStart; $i >= $iEnd; $i--): ?> {
+            <?php for ($i = $iStart; $i >= $iEnd; $i--):
+                $lbl = formatPeriodShortLabel($dataTmp[$i]["date_start"], $dataTmp[$i]["date_end"], $mode);
+            ?> {
                     index: <?= $i; ?>,
-                    label: getDayFromDate("<?= $dataTmp[$i]["date_start"] ?>") + ' - ' + getDayMonthFormatted("<?= $dataTmp[$i]["date_end"] ?>")
+                    label: <?= json_encode($lbl, JSON_UNESCAPED_UNICODE) ?>
                 },
             <?php endfor; ?>
         ];
@@ -1983,16 +2212,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         arsort($deptOrder);
         ?>
 
-        <?
+        <?php
         $weekLabels = [];
         for ($i = $iStart; $i >= $iEnd; $i--) {
-            $startDate = new DateTime($dataTmp[$i]["date_start"]);
-            $endDate = new DateTime($dataTmp[$i]["date_end"]);
-            $weekLabels[] = $startDate->format('d') .
-                '.' . $startDate->format('m') .
-                '-' . $endDate->format('d') .
-                '.' . $endDate->format('m');
-        } ?>
+            $weekLabels[] = formatPeriodShortLabel($dataTmp[$i]["date_start"], $dataTmp[$i]["date_end"], $mode);
+        }
+        ?>
 
         // Данные для графика в процентах
         const departmentPercentData = {
@@ -2114,7 +2339,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                         },
                         title: {
                             display: true,
-                            text: 'Недели',
+                            text: '<?= $xAxisTitle ?>',
                             font: {
                                 size: 12,
                                 weight: 'bold'
@@ -2655,6 +2880,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             const burgerBtn = document.getElementById('burgerToggle');
             const sidebar = document.getElementById('dateSidebar');
             const overlay = document.getElementById('menuOverlay');
+            // Переключение вкладок в сайдбаре (По неделям / По месяцам / По годам)
+            const tabs = document.querySelectorAll('.selectTab');
+            const menus = {
+                week: document.getElementById('menu-week'),
+                month: document.getElementById('menu-month'),
+                quarter: document.getElementById('menu-quarter'),
+                year: document.getElementById('menu-year')
+            };
+
+            tabs.forEach(tab => {
+                tab.addEventListener('click', function() {
+                    const target = this.dataset.target;
+                    if (target === 'quarter' || target === 'year') return;
+                    tabs.forEach(t => t.classList.remove('active'));
+                    this.classList.add('active');
+
+
+
+                    Object.keys(menus).forEach(key => {
+                        if (menus[key]) {
+                            menus[key].classList.toggle('hidden', key !== target);
+                        }
+                    });
+                });
+            });
 
             if (burgerBtn && sidebar && overlay) {
 
@@ -2836,7 +3086,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                         return;
                     }
 
-                    fetch('refresh_status.php?t=' + Date.now(), {
+                    fetch('refresh_status.php?mode=<?= $mode ?>&t=' + Date.now(), {
                             cache: 'no-store'
                         })
                         .then(function(r) {
